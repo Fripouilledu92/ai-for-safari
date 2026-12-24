@@ -52,6 +52,9 @@ class Erreur(Exception):
 
 
 # ----------------------------------------------------------------------------- pont
+REPOS_PONT = float(os.environ.get("CLAUDE_SAFARI_REPOS", "20"))      # secondes
+
+
 class Pont:
     """Le programme Swift qui parle à Safari. Une ligne JSON par demande."""
 
@@ -60,6 +63,23 @@ class Pont:
         self.proc = None
         self.n = 0
         self.verrou = threading.Lock()
+        self.repos = None
+
+    def programmer_repos(self):
+        # Batterie (14/12/2026) : après une capture, un pont resté ouvert boucle avec replayd (20 % et 126 % du processeur).
+        # Il s'éteint donc après REPOS_PONT s sans demande ; lancer() le rallume. Le banc garde ses fenêtres : on n'y touche pas.
+        if self.mode != "safari":
+            return
+        if self.repos:
+            self.repos.cancel()
+        self.repos = threading.Timer(REPOS_PONT, self.reposer, [self.n])
+        self.repos.daemon = True
+        self.repos.start()
+
+    def reposer(self, n):
+        with self.verrou:
+            if n == self.n:                           # aucune demande depuis
+                self.fermer()
 
     def lancer(self):
         if self.proc and self.proc.poll() is None:
@@ -87,6 +107,7 @@ class Pont:
             if not ligne:
                 self.proc = None
                 raise Erreur("Le pont vers Safari s'est arrêté pendant « %s »." % op, "PONT_ARRETE")
+            self.programmer_repos()
             r = json.loads(ligne.decode("utf-8"))
             if not r.get("ok"):
                 raise Erreur(traduire(r.get("code"), r.get("erreur")), r.get("code") or "ERREUR")
@@ -99,6 +120,20 @@ class Pont:
                 self.proc.wait(timeout=2)
             except Exception:
                 self.proc.kill()
+                self.proc.wait()
+
+
+def veiller_parent(pont):
+    """La session qui nous a lancés est morte sans fermer l'entrée : on s'arrête, au lieu de tourner des jours."""
+    parent = os.getppid()
+    if parent == 1:
+        return
+    def boucle():
+        while os.getppid() == parent:
+            time.sleep(30)
+        pont.fermer()
+        os._exit(0)
+    threading.Thread(target=boucle, daemon=True).start()
 
 
 def traduire(code, texte):
@@ -1419,6 +1454,7 @@ def appeler(outils, nom, args):
 def main():
     os.umask(0o077)                                   # captures, journal, listes : lisibles par la personne seulement
     safari = Safari()
+    veiller_parent(safari.pont)
     outils = Outils(safari)
     sortie = sys.stdout.buffer
 

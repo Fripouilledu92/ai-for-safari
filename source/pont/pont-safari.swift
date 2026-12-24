@@ -786,8 +786,6 @@ let typeNullAE: DescType = 0x6E75_6C6C   // 'null'
 let typeTrueAE: DescType = 0x7472_7565   // 'true'
 let typeFalseAE: DescType = 0x6661_6C73  // 'fals'
 
-var cacheSC: (Date, SCShareableContent)? = nil
-
 final class Safari: Backend {
     let nom = "safari"
     var script: NSAppleScript?
@@ -916,53 +914,42 @@ final class Safari: Backend {
                                 NSAppleEventDescriptor(int32: Int32(h))], rep)
     }
 
-    // Capture : ScreenCaptureKit, l'id de fenetre de Safari est le CGWindowID.
-    func contenu(force: Bool, _ cb: @escaping (SCShareableContent?, Error?) -> Void) {
-        if !force, let c = cacheSC, Date().timeIntervalSince(c.0) < 5 { cb(c.1, nil); return }
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, err in
-            DispatchQueue.main.async {
-                if let c = content { cacheSC = (Date(), c) }
-                cb(content, err)
-            }
-        }
-    }
-
+    // Capture par l'outil d'Apple `screencapture`, un programme qui se ferme aussitot (14/12/2026). ScreenCaptureKit dans ce
+    // programme qui reste ouvert le laissait branche a replayd : deux ponts se bloquaient ou bouclaient, batterie videe.
     func image(_ fen: Int, _ rep: @escaping ImageRep) {
         guard CGPreflightScreenCaptureAccess() else {
             rep(.failure(PErr("CAPTURE_REFUSEE", "droit Enregistrement de l'ecran absent pour ce programme"))); return
         }
-        func tenter(force: Bool) {
-            contenu(force: force) { content, err in
-                guard let content = content else {
-                    rep(.failure(PErr("CAPTURE_REFUSEE", "liste des fenetres indisponible : \(err?.localizedDescription ?? "inconnu")"))); return
-                }
-                guard let w = content.windows.first(where: { Int($0.windowID) == fen }) else {
-                    if !force { tenter(force: true) }
-                    else { rep(.failure(PErr("FENETRE_INTROUVABLE", "fenetre \(fen) introuvable pour la capture"))) }
-                    return
-                }
-                let filtre = SCContentFilter(desktopIndependentWindow: w)
-                let info = SCShareableContent.info(for: filtre)
-                let ech = Double(info.pointPixelScale)
-                let cfg = SCStreamConfiguration()
-                cfg.width = max(1, Int((Double(info.contentRect.width) * ech).rounded()))
-                cfg.height = max(1, Int((Double(info.contentRect.height) * ech).rounded()))
-                cfg.showsCursor = false
-                cfg.colorSpaceName = CGColorSpace.sRGB
-                cfg.ignoreShadowsSingleWindow = true
-                cfg.captureResolution = .best
-                SCScreenshotManager.captureImage(contentFilter: filtre, configuration: cfg) { img, e in
-                    DispatchQueue.main.async {
-                        if let img = img {
-                            rep(.success((img, Double(img.width) / Double(max(1, info.contentRect.width)))))
-                        } else {
-                            rep(.failure(PErr("INTERNE", "capture impossible : \(e?.localizedDescription ?? "inconnu")")))
-                        }
-                    }
+        guard let infos = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(fen)) as? [[String: Any]],
+              let b = infos.first(where: { ($0[kCGWindowNumber as String] as? Int) == fen })?[kCGWindowBounds as String] as? [String: Any],
+              let largeur = b["Width"] as? Double, largeur > 0 else {
+            rep(.failure(PErr("FENETRE_INTROUVABLE", "fenetre \(fen) introuvable pour la capture"))); return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let f = FileManager.default.temporaryDirectory.appendingPathComponent("pont-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: f) }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            p.arguments = ["-x", "-o", "-l\(fen)", "-t", "png", f.path]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+            let fin = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in fin.signal() }
+            var res: CGImage?
+            if (try? p.run()) != nil {
+                if fin.wait(timeout: .now() + 10) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+                else if let d = try? Data(contentsOf: f), let s = CGImageSourceCreateWithData(d as CFData, nil),
+                        let brut = CGImageSourceCreateImageAtIndex(s, 0, nil),
+                        let c = CGContext(data: nil, width: brut.width, height: brut.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    c.draw(brut, in: CGRect(x: 0, y: 0, width: brut.width, height: brut.height))
+                    res = c.makeImage()
                 }
             }
+            DispatchQueue.main.async {
+                if let img = res { rep(.success((img, Double(img.width) / largeur))) }
+                else { rep(.failure(PErr("INTERNE", "capture impossible"))) }
+            }
         }
-        tenter(force: false)
     }
 
     func calibrer(_ fen: Int, _ c1: [Int], _ c2: [Int], _ rep: @escaping Rep) {
@@ -1724,6 +1711,39 @@ func traiter(_ b: Backend, _ q: [String: Any], _ rep: @escaping Rep) {
     }
 }
 
+// MARK: - Garde batterie (14/12/2026)
+// Un pont reste ouvert apres une capture peut boucler avec replayd et vider la batterie. Il ne doit donc JAMAIS rester
+// ouvert pour rien : il s'eteint seul, quel que soit le programme qui l'a lance. Celui-ci le relance a la demande suivante.
+
+final class Garde {
+    let verrou = NSLock()
+    let parent = getppid()
+    var enCours = false
+    var limite = 900.0        // secondes au plus pour la demande en cours
+    var depuis = ProcessInfo.processInfo.systemUptime
+    var minuterie: DispatchSourceTimer?
+
+    func travail(_ oui: Bool, limite l: Double = 900) {
+        verrou.lock(); enCours = oui; limite = l; depuis = ProcessInfo.processInfo.systemUptime; verrou.unlock()
+    }
+    /// repos : secondes sans demande avant l'arret (nil : seulement si le parent meurt).
+    func demarrer(repos: Double?) {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "pont.garde"))
+        t.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
+        t.setEventHandler { [self] in
+            if parent != 1 && getppid() != parent { _exit(0) }
+            guard let repos = repos else { return }
+            verrou.lock()
+            let age = ProcessInfo.processInfo.systemUptime - depuis
+            if age > (enCours ? limite : repos) { _exit(0) }    // sous verrou : aucune demande ne peut commencer entre-temps
+            verrou.unlock()
+        }
+        t.resume()
+        minuterie = t
+    }
+}
+let garde = Garde()
+
 // MARK: - Demarrage
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -1746,6 +1766,7 @@ if args.first == "dictee" {   // mode a part, qui reste ouvert : voir docs/PROTO
         else { journal("argument inconnu : \(args[i])"); exit(2) }
         i += 1
     }
+    garde.demarrer(repos: nil)
     lancerDictee(langue, micro: micro, local: local)
 }
 if args.first == "micros" { listerMicros() }
@@ -1769,17 +1790,22 @@ let backend: Backend = (mode == "banc") ? Banc() : Safari()
 let lecteur = Thread {
     while let ligne = readLine(strippingNewline: true) {
         if ligne.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+        garde.travail(true)
         guard let data = ligne.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            garde.travail(false)
             ecrireReponse(NSNull(), .ko("ARGUMENT", "ligne JSON invalide"))
             continue
         }
+        // macOS ne repond parfois jamais a une capture : on n'attend pas sans fin.
+        if let op = obj["op"] as? String, op == "capture" || op == "calibrer" { garde.travail(true, limite: 20) }
         let ident: Any = obj["id"] ?? NSNull()
         let sem = DispatchSemaphore(value: 0)
         let une = Une()
         DispatchQueue.main.async {
             traiter(backend, obj) { res in
                 guard une.premiere() else { return }
+                garde.travail(false)
                 ecrireReponse(ident, res)
                 sem.signal()
             }
@@ -1789,5 +1815,6 @@ let lecteur = Thread {
     exit(0)
 }
 lecteur.start()
+garde.demarrer(repos: mode == "safari" ? 30 : nil)      // le banc garde ses fenetres en memoire
 
 app.run()
